@@ -1,0 +1,82 @@
+name: Build PT15000-H01 updated image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build rtl9617c/generic PT1500-H01
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@v7
+        with:
+          root-reserve-mb: 8192
+          swap-size-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Checkout source and overlay files
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd rustc cargo
+
+      - name: Verify target and feed
+        run: |
+          grep -n 'youhua_pt1500_h01_2p5g' target/linux/rtl9617c/image/Makefile
+          cat feeds.conf
+          df -h
+
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target
+        run: |
+          cp configs/pt15000-h01.config .config
+          make defconfig
+          grep -E 'CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(meow|luci-app-meow|kmod-(zram|tcp-bbr|sched|sched-core|sched-cake|wireguard|tun|nft-socket|nft-tproxy)|zram-swap|tc-tiny|conntrack|nftables-json|luci-proto-wireguard)' .config > selected-config.txt || true
+          cat selected-config.txt
+
+      - name: Build firmware
+        run: |
+          make -j"$(nproc)" V=s 2>&1 | tee build.log
+
+      - name: Collect images and verification files
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cp -a bin/targets/rtl9617c/generic artifacts/ 2>/dev/null || true
+          cp selected-config.txt artifacts/ 2>/dev/null || true
+          (cd artifacts && sha256sum rtl9617c/generic/* 2>/dev/null > SHA256SUMS || true)
+          ls -lh artifacts/rtl9617c/generic 2>/dev/null || true
+
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt15000-h01-updated-image
+          path: artifacts
+          retention-days: 30

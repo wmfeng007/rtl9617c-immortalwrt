@@ -1,0 +1,479 @@
+#!/bin/sh
+# KidNet parental-control manager for PT15000-H01
+# Config: /etc/kidnet/devices.conf (id|label|MAC|IP)
+# State:  /etc/kidnet/state (id|allow|block|limit)
+# Domains: /etc/blocked_domains.txt
+
+CONF=/etc/kidnet/devices.conf
+KNOWN=/etc/kidnet/known_devices.txt
+STATE=/etc/kidnet/state
+DOMAINS=/etc/blocked_domains.txt
+NFT=/usr/share/kidnet/nftables.nft
+MEOW=/etc/meow/config.yaml
+WHITELIST_FLAG=/etc/kidnet/whitelist.enabled
+ALLHOUSE_FLAG=/etc/kidnet/allhouse.enabled
+RATE='50 kbytes/second'
+BURST='20 kbytes'
+
+log() { logger -t kidnet "$*"; }
+err() { printf '%s\n' "$*" >&2; }
+
+valid_id() { printf '%s\n' "$1" | grep -Eq '^[a-z0-9_]+$'; }
+valid_mac() { printf '%s\n' "$1" | grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; }
+valid_ip() { printf '%s\n' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+valid_domain() { printf '%s\n' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'; }
+
+normalize_mac() { printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d ' \t\r'; }
+
+devices() {
+	[ -f "$CONF" ] || return 0
+	while IFS='|' read -r id label mac ip extra; do
+		id=$(printf '%s' "$id" | tr -d ' \t\r')
+		[ -n "$id" ] || continue
+		case "$id" in \#*) continue;; esac
+		label=$(printf '%s' "$label" | tr -d '\r')
+		mac=$(normalize_mac "$mac")
+		ip=$(printf '%s' "$ip" | tr -d ' \t\r')
+		printf '%s|%s|%s|%s\n' "$id" "$label" "$mac" "$ip"
+	done < "$CONF"
+}
+
+get_device() {
+	want=$1
+	devices | while IFS='|' read -r id label mac ip; do
+		if [ "$id" = "$want" ]; then
+			printf '%s|%s|%s\n' "$label" "$mac" "$ip"
+			break
+		fi
+	done
+}
+
+state_get() {
+	id=$1
+	[ -f "$STATE" ] || { echo allow; return; }
+	mode=$(awk -F'|' -v id="$id" '$1==id {m=$2} END {if (m=="") print "allow"; else print m}' "$STATE")
+	case "$mode" in allow|block|limit) echo "$mode" ;; *) echo allow ;; esac
+}
+
+state_set() {
+	id=$1
+	mode=$2
+	mkdir -p /etc/kidnet
+	touch "$STATE"
+	tmp=$(mktemp /tmp/kidnet-state.XXXXXX) || return 1
+	awk -F'|' -v id="$id" -v mode="$mode" '
+		BEGIN { done=0 }
+		$1==id { if (!done) { print id "|" mode; done=1 } next }
+		{ print }
+		END { if (!done) print id "|" mode }
+	' "$STATE" > "$tmp" && mv "$tmp" "$STATE"
+}
+
+known_macs() {
+	{
+		[ -f "$KNOWN" ] && while IFS='|' read -r mac label rest; do
+			mac=$(normalize_mac "$mac")
+			case "$mac" in ''|\#*) continue;; esac
+			valid_mac "$mac" && printf '%s\n' "$mac"
+		done < "$KNOWN"
+		devices | while IFS='|' read -r id label mac ip; do
+			[ -n "$mac" ] && valid_mac "$mac" && printf '%s\n' "$mac"
+		done
+	} | awk '!seen[$0]++'
+}
+
+domain_list() {
+	[ -f "$DOMAINS" ] || return 0
+	sed 's/#.*$//' "$DOMAINS" | tr 'A-Z' 'a-z' | tr -d ' \t\r' | awk 'NF && !seen[$0]++'
+}
+
+normalize_domain() {
+	printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -e 's#^[a-z][a-z0-9+.-]*://##' -e 's#/.*$##' -e 's#:.*$##' -e 's#^\.*##' -e 's#\.*$##'
+}
+
+clear_conntrack() {
+	ip=$1
+	[ -n "$ip" ] || return 0
+	conntrack -D -s "$ip" >/dev/null 2>&1 || true
+	conntrack -D -d "$ip" >/dev/null 2>&1 || true
+}
+
+nft_add() {
+	setn=$1
+	elem=$2
+	[ -n "$elem" ] || return 0
+	nft add element inet kidnet "$setn" "{ $elem }" >/dev/null 2>&1 || true
+}
+
+nft_del() {
+	setn=$1
+	elem=$2
+	[ -n "$elem" ] || return 0
+	nft delete element inet kidnet "$setn" "{ $elem }" >/dev/null 2>&1 || true
+}
+
+is_configured() {
+	mac=$1
+	ip=$2
+	[ -n "$mac" ] && valid_mac "$mac" && [ -n "$ip" ] && valid_ip "$ip"
+}
+
+apply_mode() {
+	id=$1
+	mode=$2
+	valid_id "$id" || { err "invalid device id"; return 1; }
+	info=$(get_device "$id")
+	if [ -z "$info" ]; then
+		err "device $id not found"
+		return 1
+	fi
+	label=$(printf '%s' "$info" | cut -d'|' -f1)
+	mac=$(printf '%s' "$info" | cut -d'|' -f2)
+	ip=$(printf '%s' "$info" | cut -d'|' -f3)
+	case "$mode" in
+	block)
+		is_configured "$mac" "$ip" || { err "device $id is not configured with MAC+IP"; return 1; }
+		nft_add blocked_macs "$mac"
+		nft_add blocked_ips "$ip"
+		nft_del "lim_$id" "$ip"
+		clear_conntrack "$ip"
+		;;
+	limit)
+		[ -n "$ip" ] && valid_ip "$ip" || { err "device $id has no valid IP"; return 1; }
+		nft_del blocked_macs "$mac"
+		nft_del blocked_ips "$ip"
+		nft_add "lim_$id" "$ip"
+		clear_conntrack "$ip"
+		;;
+	allow)
+		nft_del blocked_macs "$mac"
+		nft_del blocked_ips "$ip"
+		nft_del "lim_$id" "$ip"
+		;;
+	*)
+		err "invalid mode"
+		return 1
+		;;
+	esac
+	state_set "$id" "$mode"
+}
+
+apply_saved_modes() {
+	devices | while IFS='|' read -r id label mac ip; do
+		valid_id "$id" || continue
+		mode=$(state_get "$id")
+		[ "$mode" = allow ] && continue
+		apply_mode "$id" "$mode" || true
+	done
+}
+
+emit_set() {
+	name=$1
+	type=$2
+	elements=$3
+	printf '  set %s {\n    type %s;\n' "$name" "$type"
+	[ -n "$elements" ] && printf '    elements = { %s }\n' "$elements"
+	printf '  }\n'
+}
+
+generate_nft() {
+	WAN=$(uci -q get network.wan.device 2>/dev/null)
+	[ -n "$WAN" ] || WAN=lan1
+	valid_id "$WAN" || { err "invalid WAN device"; return 1; }
+	mkdir -p /usr/share/kidnet
+	work=$(mktemp -d /tmp/kidnet-nft.XXXXXX) || return 1
+	kidmacs="$work/kidmacs"
+	knownmacs="$work/knownmacs"
+	: > "$kidmacs"
+	: > "$knownmacs"
+	devices | while IFS='|' read -r id label mac ip; do
+		valid_id "$id" || continue
+		[ -n "$mac" ] && valid_mac "$mac" && printf '%s\n' "$mac" >> "$kidmacs"
+	done
+	known_macs > "$knownmacs"
+	elements_kid=$(sort -u "$kidmacs" 2>/dev/null | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+	elements_known=$(sort -u "$knownmacs" 2>/dev/null | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+
+	out="$work/nft"
+	{
+		printf 'table inet kidnet {\n'
+		printf '  set local_nets {\n    type ipv4_addr;\n    flags interval;\n    auto-merge;\n    elements = { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 127.0.0.0/8, 169.254.0.0/16, 100.64.0.0/10 }\n  }\n'
+		emit_set kid_macs ether_addr "$elements_kid"
+		emit_set allowed_macs ether_addr "$elements_known"
+		emit_set blocked_macs ether_addr ""
+		emit_set blocked_ips ipv4_addr ""
+		devices | while IFS='|' read -r id label mac ip; do
+			valid_id "$id" || continue
+			printf '  set lim_%s {\n    type ipv4_addr;\n  }\n' "$id"
+		done
+		cat <<'NFT'
+  chain dns_hijack {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+    iifname != "br-lan" return
+    meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :53
+    meta nfproto ipv4 meta l4proto tcp th dport 53 redirect to :53
+  }
+  chain forward_guard {
+    type filter hook forward priority filter; policy accept;
+NFT
+		if [ -f "$WHITELIST_FLAG" ]; then
+			printf '    iifname "br-lan" ether saddr != @allowed_macs drop\n'
+		fi
+		printf '    iifname "br-lan" ether saddr @kid_macs meta nfproto ipv4 meta l4proto tcp th dport 853 drop\n'
+		printf '    iifname "br-lan" oifname "%s" ip daddr @local_nets accept\n' "$WAN"
+		printf '    iifname "br-lan" oifname "%s" ether saddr @blocked_macs drop\n' "$WAN"
+		printf '    iifname "%s" oifname "br-lan" ip saddr @local_nets accept\n' "$WAN"
+		printf '    iifname "%s" oifname "br-lan" ip daddr @blocked_ips drop\n' "$WAN"
+		devices | while IFS='|' read -r id label mac ip; do
+			valid_id "$id" || continue
+			[ -n "$ip" ] && valid_ip "$ip" || continue
+			printf '    iifname "%s" oifname "br-lan" ip daddr @lim_%s limit rate %s burst %s accept\n' "$WAN" "$id" "$RATE" "$BURST"
+			printf '    iifname "%s" oifname "br-lan" ip daddr @lim_%s drop\n' "$WAN" "$id"
+		done
+		printf '  }\n}\n'
+	} > "$out"
+	if ! nft -c -f "$out" >/tmp/kidnet-nft-check.log 2>&1; then
+		err "nft syntax check failed:"
+		cat /tmp/kidnet-nft-check.log >&2
+		rm -rf "$work"
+		return 1
+	fi
+	mv "$out" "$NFT"
+	nft delete table inet kidnet 2>/dev/null || true
+	if ! nft -f "$NFT" >/tmp/kidnet-nft-load.log 2>&1; then
+		err "nft load failed:"
+		cat /tmp/kidnet-nft-load.log >&2
+		rm -rf "$work"
+		return 1
+	fi
+	rm -rf "$work"
+	apply_saved_modes
+	log "nft rules regenerated"
+}
+
+sync_meow_rules() {
+	restart=${1:-no}
+	[ -f "$MEOW" ] || { err "meow config missing"; return 1; }
+	grep -q '# KIDNET_RULES_BEGIN' "$MEOW" || { err "meow config lacks KIDNET markers"; return 1; }
+	grep -q '# KIDNET_RULES_END' "$MEOW" || { err "meow config lacks KIDNET markers"; return 1; }
+	work=$(mktemp -d /tmp/kidnet-meow.XXXXXX) || return 1
+	domf="$work/domains"
+	rules="$work/rules"
+	: > "$rules"
+	domain_list > "$domf"
+	devices | while IFS='|' read -r id label mac ip; do
+		[ -n "$ip" ] && valid_ip "$ip" || continue
+		while IFS= read -r d; do
+			[ -n "$d" ] || continue
+			printf '  - AND,((SRC-IP-CIDR,%s/32),(DOMAIN-SUFFIX,%s)),REJECT\n' "$ip" "$d" >> "$rules"
+		done < "$domf"
+	done
+	new="$work/config.yaml"
+	awk -v rf="$rules" '
+		/# KIDNET_RULES_BEGIN/ {
+			print
+			while ((getline line < rf) > 0) print line
+			close(rf)
+			skipping=1
+			next
+		}
+		/# KIDNET_RULES_END/ {
+			skipping=0
+			print
+			next
+		}
+		skipping { next }
+		{ print }
+	' "$MEOW" > "$new"
+	if ! /usr/bin/meow -d /etc/meow -f "$new" -t >/tmp/kidnet-meow-check.log 2>&1; then
+		err "meow config validation failed:"
+		tail -20 /tmp/kidnet-meow-check.log >&2
+		rm -rf "$work"
+		return 1
+	fi
+	cp "$new" "$MEOW"
+	chmod 600 "$MEOW"
+	rm -rf "$work"
+	if [ "$restart" = restart ]; then
+		/etc/init.d/meow restart >/dev/null 2>&1 || true
+	fi
+	log "meow rules regenerated"
+}
+
+sync_allhouse() {
+	uci -q delete dhcp.@dnsmasq[0].address
+	if [ -f "$ALLHOUSE_FLAG" ]; then
+		domain_list | while IFS= read -r d; do
+			[ -n "$d" ] || continue
+			uci add_list dhcp.@dnsmasq[0].address="/$d/0.0.0.0"
+		done
+	fi
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+sync_whitelist_dhcp() {
+	uci -q delete dhcp.@dnsmasq[0].extraconftext
+	if [ -f "$WHITELIST_FLAG" ]; then
+		uci set dhcp.@dnsmasq[0].extraconftext='dhcp-ignore=tag:!known'
+	fi
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+whitelist_known_check() {
+	[ -n "$(known_macs)" ] || { err "no known MACs configured"; return 1; }
+	uci show dhcp | grep -q '=host' || { err "no static dhcp hosts exist; create them before enabling whitelist"; return 1; }
+	return 0
+}
+
+cmd_init() {
+	generate_nft || return 1
+	sync_meow_rules no || true
+	return 0
+}
+
+cmd_list() {
+	devices | while IFS='|' read -r id label mac ip; do
+		valid_id "$id" || continue
+		mode=$(state_get "$id")
+		configured=0
+		is_configured "$mac" "$ip" && configured=1
+		printf '%s|%s|%s|%s|%s|%s\n' "$id" "$label" "$mac" "$ip" "$mode" "$configured"
+	done
+}
+
+cmd_all() {
+	mode=$1
+	devices | while IFS='|' read -r id label mac ip; do
+		valid_id "$id" || continue
+		if [ "$mode" != allow ]; then
+			is_configured "$mac" "$ip" || continue
+		fi
+		apply_mode "$id" "$mode" || true
+	done
+}
+
+cmd_whitelist() {
+	case "${1:-status}" in
+	status)
+		if [ -f "$WHITELIST_FLAG" ]; then echo on; else echo off; fi
+		;;
+	on)
+		whitelist_known_check || return 1
+		touch "$WHITELIST_FLAG"
+		sync_whitelist_dhcp
+		generate_nft || return 1
+		;;
+	off)
+		rm -f "$WHITELIST_FLAG"
+		sync_whitelist_dhcp
+		generate_nft || return 1
+		;;
+	*) err "usage: kidnet whitelist on|off|status"; return 1;;
+	esac
+}
+
+cmd_allhouse() {
+	case "${1:-status}" in
+	status)
+		if [ -f "$ALLHOUSE_FLAG" ]; then echo on; else echo off; fi
+		;;
+	on)
+		[ -n "$(domain_list)" ] || { err "no domains configured"; return 1; }
+		touch "$ALLHOUSE_FLAG"
+		sync_allhouse
+		;;
+	off)
+		rm -f "$ALLHOUSE_FLAG"
+		sync_allhouse
+		;;
+	toggle)
+		if [ -f "$ALLHOUSE_FLAG" ]; then cmd_allhouse off; else cmd_allhouse on; fi
+		;;
+	*) err "usage: kidnet allhouse on|off|status|toggle"; return 1;;
+	esac
+}
+
+cmd_add_domain() {
+	d=$(normalize_domain "$1")
+	valid_domain "$d" || { err "invalid domain"; return 1; }
+	if domain_list | grep -Fqx "$d"; then
+		err "domain already listed"
+		return 1
+	fi
+	mkdir -p /etc/kidnet
+	printf '%s\n' "$d" >> "$DOMAINS"
+	if ! sync_meow_rules restart; then
+		sed -i "/^$(printf '%s' "$d" | sed 's/[.[\*^$]/\\&/g')\$/d" "$DOMAINS"
+		return 1
+	fi
+	if [ -f "$ALLHOUSE_FLAG" ]; then
+		sync_allhouse
+	fi
+	printf 'added %s\n' "$d"
+}
+
+cmd_remove_domain() {
+	d=$(normalize_domain "$1")
+	valid_domain "$d" || { err "invalid domain"; return 1; }
+	domain_list | grep -Fqx "$d" || { err "domain not listed"; return 1; }
+	tmp=$(mktemp /tmp/kidnet-domains.XXXXXX) || return 1
+	awk -v d="$d" '$0 != d' "$DOMAINS" > "$tmp"
+	mv "$tmp" "$DOMAINS"
+	sync_meow_rules restart || true
+	if [ -f "$ALLHOUSE_FLAG" ]; then
+		sync_allhouse
+	fi
+	printf 'removed %s\n' "$d"
+}
+
+case "${1:-status}" in
+	init)
+		cmd_init
+		;;
+	reload)
+		generate_nft && sync_meow_rules restart
+		;;
+	list)
+		cmd_list
+		;;
+	block|limit|allow)
+		if [ -n "${2:-}" ]; then
+			apply_mode "$2" "$1"
+		else
+			cmd_all "$1"
+		fi
+		;;
+	blockall)
+		cmd_all block
+		;;
+	allowall)
+		cmd_all allow
+		;;
+	domains)
+		domain_list
+		;;
+	add-domain)
+		cmd_add_domain "${2:-}"
+		;;
+	remove-domain)
+		cmd_remove_domain "${2:-}"
+		;;
+	allhouse)
+		cmd_allhouse "${2:-status}"
+		;;
+	whitelist)
+		cmd_whitelist "${2:-status}"
+		;;
+	status)
+		echo "domains=$(domain_list | wc -l) allhouse=$(cmd_allhouse status) whitelist=$(cmd_whitelist status)"
+		;;
+	stop)
+		nft delete table inet kidnet 2>/dev/null || true
+		;;
+	*)
+		err "usage: kidnet init|reload|list|block [id]|limit [id]|allow [id]|blockall|allowall|add-domain <d>|remove-domain <d>|domains|allhouse on|off|status|toggle|whitelist on|off|status"
+		exit 1
+		;;
+esac

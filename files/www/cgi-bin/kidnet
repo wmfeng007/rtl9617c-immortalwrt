@@ -1,0 +1,268 @@
+#!/bin/sh
+# KidNet mobile parental-control CGI page for uhttpd.
+# Login uses a password form and an HttpOnly session cookie.
+
+KIDNET=/usr/bin/kidnet
+PWFILE=/etc/kidnet/web_password
+TOKENFILE=/etc/kidnet/session_token
+COOKIE_NAME=kidnet_session
+ACTION=""
+DEVICE=""
+DOMAIN=""
+PASSWORD=""
+MSG=""
+LOGIN_ERROR=""
+SET_COOKIE=0
+REQUEST_METHOD=${REQUEST_METHOD:-GET}
+
+WEB_PASSWORD=$(tr -d '\r\n' < "$PWFILE" 2>/dev/null)
+SESSION_TOKEN=$(tr -d '\r\n' < "$TOKENFILE" 2>/dev/null)
+
+parse_post() {
+	[ "$REQUEST_METHOD" = "POST" ] || return 0
+	len=${CONTENT_LENGTH:-0}
+	case "$len" in ''|*[!0-9]*) len=0 ;; esac
+	[ "$len" -gt 0 ] || return 0
+	[ "$len" -le 8192 ] || len=8192
+	body=$(dd bs=1 count="$len" 2>/dev/null)
+	[ -n "$body" ] || return 0
+	oldifs=$IFS
+	IFS='&'
+	for pair in $body; do
+		key=${pair%%=*}
+		val=${pair#*=}
+		case "$key" in
+			action) ACTION=$val ;;
+			device) DEVICE=$val ;;
+			domain) DOMAIN=$val ;;
+			password) PASSWORD=$val ;;
+		esac
+	done
+	IFS=$oldifs
+}
+
+html_escape() {
+	sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+echo_header() {
+	printf 'Content-Type: text/html; charset=utf-8\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	if [ "$SET_COOKIE" = "1" ]; then
+		printf 'Set-Cookie: %s=%s; Path=/cgi-bin/kidnet; Max-Age=2592000; HttpOnly; SameSite=Strict\r\n' "$COOKIE_NAME" "$SESSION_TOKEN"
+	fi
+	printf '\r\n'
+}
+
+parse_post
+
+AUTH=0
+if [ -n "$SESSION_TOKEN" ]; then
+	cookie_token=$(printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed -n "s/^[[:space:]]*${COOKIE_NAME}=//p" | head -n 1)
+	[ "$cookie_token" = "$SESSION_TOKEN" ] && AUTH=1
+fi
+
+if [ "$AUTH" = "0" ] && [ "$ACTION" = "login" ]; then
+	if [ -n "$WEB_PASSWORD" ] && [ "$PASSWORD" = "$WEB_PASSWORD" ]; then
+		AUTH=1
+		SET_COOKIE=1
+	else
+		LOGIN_ERROR=1
+	fi
+fi
+
+if [ "$AUTH" = "0" ]; then
+	echo_header
+	cat <<'HTML'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>家长控制 · 登录</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f3f5f8;color:#18202c;padding:24px}
+.card{max-width:420px;margin:8vh auto;background:#fff;border-radius:16px;box-shadow:0 6px 24px rgba(15,25,40,.08);padding:24px}
+h1{font-size:22px;margin:0 0 6px}p{color:#5a6676;line-height:1.55;margin:0 0 18px}
+label{display:block;font-size:14px;color:#394a5e;margin-bottom:6px}
+input[type=password]{width:100%;font-size:18px;padding:12px 14px;border:1px solid #cfd8e3;border-radius:10px;background:#fbfcfe}
+button{width:100%;margin-top:14px;font-size:17px;font-weight:600;padding:13px 14px;border:0;border-radius:10px;background:#1f6feb;color:#fff;cursor:pointer}
+.err{color:#b42318;background:#fff1f0;border:1px solid #ffd6d2;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:14px}
+.foot{margin-top:14px;font-size:12px;color:#8a96a6}
+</style></head><body>
+<div class="card">
+<h1>家长控制</h1>
+<p>请输入管理密码。登录后可在手机上切换设备断网、限速和网址黑名单。</p>
+HTML
+	if [ "$LOGIN_ERROR" = "1" ]; then
+		printf '<div class="err">密码错误，请重试。</div>\n'
+	fi
+	cat <<'HTML'
+<form method="post" action="/cgi-bin/kidnet">
+<input type="hidden" name="action" value="login">
+<label for="password">管理密码</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+<button type="submit">登录</button>
+</form>
+<div class="foot">PT15000-H01 · KidNet</div>
+</div>
+</body></html>
+HTML
+	exit 0
+fi
+
+if [ "$ACTION" = "logout" ]; then
+	printf 'Content-Type: text/html; charset=utf-8\r\n'
+	printf 'Set-Cookie: %s=; Path=/cgi-bin/kidnet; Max-Age=0; HttpOnly; SameSite=Strict\r\n' "$COOKIE_NAME"
+	printf '\r\n'
+	printf '<meta http-equiv="refresh" content="0;url=/cgi-bin/kidnet">\n'
+	exit 0
+fi
+
+if [ "$REQUEST_METHOD" = "POST" ] && [ -n "$ACTION" ] && [ "$ACTION" != "login" ]; then
+	rc=0
+	out=""
+	case "$ACTION" in
+	block|limit|allow)
+		case "$DEVICE" in
+		''|*[!a-z0-9_]*) rc=1; out="无效设备" ;;
+		*) out=$($KIDNET "$ACTION" "$DEVICE" 2>&1); rc=$? ;;
+		esac
+		;;
+	blockall|allowall)
+		out=$($KIDNET "$ACTION" 2>&1); rc=$?
+		;;
+	adddomain)
+		out=$($KIDNET add-domain "$DOMAIN" 2>&1); rc=$?
+		;;
+	removedomain)
+		out=$($KIDNET remove-domain "$DOMAIN" 2>&1); rc=$?
+		;;
+	toggleallhouse)
+		out=$($KIDNET allhouse toggle 2>&1); rc=$?
+		;;
+	*)
+		rc=1; out="未知操作"
+		;;
+	esac
+	if [ "$rc" = "0" ]; then
+		MSG="操作成功"
+	else
+		MSG="操作失败：$(printf '%s' "$out" | tr '\n' ' ')"
+	fi
+fi
+
+echo_header
+cat <<'HTML'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>家长控制</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f3f5f8;color:#18202c;padding:14px}
+.wrap{max-width:860px;margin:0 auto}
+h1{font-size:22px;margin:4px 0 12px}
+h2{font-size:16px;margin:20px 0 10px;color:#303d4e}
+.msg{padding:11px 13px;border-radius:10px;margin-bottom:12px;background:#eaf3ff;border:1px solid #c9defb;color:#164b8b}
+.msg.err{background:#fff1f0;border-color:#ffd6d2;color:#b42318}
+.top{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.device{background:#fff;border-radius:14px;box-shadow:0 3px 14px rgba(15,25,40,.06);padding:14px;margin-bottom:10px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.name{font-weight:700;font-size:17px}
+.meta{font-size:12px;color:#7b8796;margin-top:4px;word-break:break-all}
+.badge{font-size:12px;font-weight:600;border-radius:999px;padding:4px 9px;white-space:nowrap}
+.allow{background:#e8f8ee;color:#176c3a}.block{background:#ffeceb;color:#b42318}.limit{background:#fff5e1;color:#8a5a00}.pending{background:#eef1f5;color:#6b7685}
+.btns{display:flex;gap:8px;margin-top:12px}
+button{font:inherit;font-size:15px;font-weight:600;padding:10px 12px;border:0;border-radius:10px;cursor:pointer;background:#e9eef5;color:#253246}
+button.blue{background:#1f6feb;color:#fff}button.red{background:#d92d20;color:#fff}button.amber{background:#f0a000;color:#fff}button.green{background:#178a50;color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.small{padding:7px 10px;font-size:13px}
+.panel{background:#fff;border-radius:14px;box-shadow:0 3px 14px rgba(15,25,40,.06);padding:14px;margin-bottom:12px}
+.domains{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.chip{display:inline-flex;align-items:center;gap:6px;background:#f1f5fa;border-radius:999px;padding:5px 6px 5px 11px;font-size:13px}
+.chip form{margin:0}
+input[type=text]{width:100%;font-size:16px;padding:11px 12px;border:1px solid #cfd8e3;border-radius:10px;background:#fbfcfe;margin-bottom:9px}
+.smallnote{font-size:12px;color:#7b8796;line-height:1.5;margin-top:8px}
+a.logout{color:#1f6feb;text-decoration:none;font-size:13px}
+.pending-note{color:#8a96a6;font-size:13px;margin-top:8px}
+</style></head><body><div class="wrap">
+<h1>家长控制</h1>
+HTML
+if [ -n "$MSG" ]; then
+	escaped_msg=$(printf '%s' "$MSG" | html_escape)
+	case "$MSG" in
+	操作成功*) printf '<div class="msg">%s</div>\n' "$escaped_msg" ;;
+	*) printf '<div class="msg err">%s</div>\n' "$escaped_msg" ;;
+	esac
+fi
+
+printf '<div class="top">\n'
+printf '<form method="post"><button class="red" name="action" value="blockall">一键全部断网</button></form>\n'
+printf '<form method="post"><button class="blue" name="action" value="allowall">全部恢复</button></form>\n'
+printf '<form method="post" style="margin-left:auto"><input type="hidden" name="action" value="logout"><button class="small" type="submit">退出</button></form>\n'
+printf '</div>\n'
+
+klist=$($KIDNET list 2>/dev/null)
+if [ -n "$klist" ]; then
+	printf '%s\n' "$klist" | while IFS='|' read -r id label mac ip mode configured; do
+		[ -n "$id" ] || continue
+		label_e=$(printf '%s' "$label" | html_escape)
+		mac_e=$(printf '%s' "$mac" | html_escape)
+		ip_e=$(printf '%s' "$ip" | html_escape)
+		case "$mode" in
+		block) badge_class=block; badge_text=已断网 ;;
+		limit) badge_class=limit; badge_text=限速中 ;;
+		*) badge_class=allow; badge_text=正常 ;;
+		esac
+		if [ "$configured" != "1" ]; then
+			badge_class=pending; badge_text=待配置
+		fi
+		printf '<div class="device"><div class="row"><span class="name">%s</span><span class="badge %s">%s</span></div>\n' "$label_e" "$badge_class" "$badge_text"
+		printf '<div class="meta">ID: %s &nbsp; MAC: %s &nbsp; IP: %s</div>\n' "$(printf '%s' "$id" | html_escape)" "${mac_e:-—}" "${ip_e:-—}"
+		if [ "$configured" = "1" ]; then
+			printf '<form method="post" class="btns"><input type="hidden" name="device" value="%s">' "$(printf '%s' "$id" | html_escape)"
+			printf '<button class="red" name="action" value="block">断网</button>'
+			printf '<button class="amber" name="action" value="limit">限速</button>'
+			printf '<button class="green" name="action" value="allow">恢复</button></form>'
+		else
+			printf '<div class="pending-note">尚未填写 MAC 和 IP，请编辑 /etc/kidnet/devices.conf 后刷新。</div>'
+		fi
+		printf '</div>\n'
+	done
+else
+	printf '<div class="panel"><div class="pending-note">尚未配置受控设备。</div></div>\n'
+fi
+
+printf '<h2>网址/域名黑名单（对孩子设备生效）</h2>\n<div class="panel">\n'
+doms=$($KIDNET domains 2>/dev/null)
+if [ -n "$doms" ]; then
+	printf '<div class="domains">\n'
+	printf '%s\n' "$doms" | while IFS= read -r d; do
+		[ -n "$d" ] || continue
+		de=$(printf '%s' "$d" | html_escape)
+		printf '<span class="chip">%s<form method="post"><input type="hidden" name="domain" value="%s"><button class="small" name="action" value="removedomain" title="删除">×</button></form></span>\n' "$de" "$de"
+	done
+	printf '</div>\n'
+else
+	printf '<div class="smallnote">当前没有额外域名；仍会按规则拦截广告分类。</div>\n'
+fi
+cat <<'HTML'
+<form method="post">
+<input type="text" name="domain" placeholder="输入主域名，例如 douyin.com" autocapitalize="off" autocomplete="off" required>
+<button class="blue" name="action" value="adddomain">添加并重载生效</button>
+</form>
+HTML
+ah=$($KIDNET allhouse status 2>/dev/null)
+if [ "$ah" = "on" ]; then
+	printf '<div class="smallnote">全屋拦截：<strong>已开启</strong>（通过 dnsmasq address 对所有局域网设备生效）</div>\n'
+	printf '<form method="post" style="margin-top:9px"><button class="amber" name="action" value="toggleallhouse">关闭全屋拦截</button></form>\n'
+else
+	printf '<div class="smallnote">全屋拦截：<strong>关闭</strong>（当前仅对孩子设备生效）</div>\n'
+	printf '<form method="post" style="margin-top:9px"><button class="blue" name="action" value="toggleallhouse">开启全屋拦截</button></form>\n'
+fi
+wl=$($KIDNET whitelist status 2>/dev/null)
+if [ "$wl" = "on" ]; then
+	wlt="已开启"; else wlt="已关闭"; fi
+printf '<div class="smallnote">未知 MAC 白名单拦截：%s</div>\n' "$wlt"
+printf '</div>\n'
+printf '<div class="smallnote">仅断外网；同一局域网内设备互通不受影响。域名黑名单通过 meow-rs 规则匹配受控设备 IP。</div>\n'
+printf '</div></body></html>\n'
+exit 0
