@@ -8,7 +8,6 @@ on:
     paths:
       - '.github/workflows/pt15000-image.yml'
       - 'configs/pt15000-h01.config'
-      - 'feeds.conf'
       - 'files/**'
 
 permissions:
@@ -61,12 +60,14 @@ jobs:
       - name: Verify target and feed
         run: |
           grep -n 'youhua_pt1500_h01_2p5g' target/linux/rtl9617c/image/Makefile
-          cat feeds.conf
+          tail -n 8 feeds.conf.default
           ls -lh files/etc/meow/geosite.dat files/usr/bin/kidnet files/www/cgi-bin/kidnet
 
       - name: Update and install feeds
         run: |
           set -e
+          printf '%s\n' 'src-git meowfeed https://github.com/zow2023/luci-app-meow.git^db04b9ecc0d38965da99ddc82cebdf481f0490b0' >> feeds.conf.default
+          tail -n 3 feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
