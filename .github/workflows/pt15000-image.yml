@@ -5,6 +5,11 @@ on:
   push:
     branches:
       - pt15000-h01-image
+    paths:
+      - '.github/workflows/pt15000-image.yml'
+      - 'configs/pt15000-h01.config'
+      - 'feeds.conf'
+      - 'files/**'
 
 permissions:
   contents: read
@@ -12,20 +17,9 @@ permissions:
 jobs:
   build:
     name: Build rtl9617c/generic PT1500-H01
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     steps:
-      - name: Maximize build space
-        uses: easimon/maximize-build-space@v7
-        with:
-          root-reserve-mb: 8192
-          swap-size-mb: 2048
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-
       - name: Checkout source and overlay files
         uses: actions/checkout@v4
         with:
@@ -33,53 +27,111 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          set -e
+          df -h
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
-            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
-            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
-            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
-            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
-            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
-            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
-            zlib1g-dev zstd rustc cargo
+            bzip2 ccache clang clang-18 cmake cpio curl device-tree-compiler ecj fastjar flex \
+            g++ g++-multilib gawk gcc-multilib gettext git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld lld-18 llvm llvm-18 lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-cryptography python3-docutils \
+            python3-pip python3-ply python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd
+          clang-18 --version
+          ld.lld-18 --version
+          llvm-objcopy-18 --version || llvm-objcopy --version
+          df -h
+
+      - name: Install Rust and musl target
+        run: |
+          set -e
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
+          rustup target add aarch64-unknown-linux-musl
+          rustup target list --installed
 
       - name: Verify target and feed
         run: |
           grep -n 'youhua_pt1500_h01_2p5g' target/linux/rtl9617c/image/Makefile
           cat feeds.conf
-          df -h
+          ls -lh files/etc/meow/geosite.dat files/usr/bin/kidnet files/www/cgi-bin/kidnet
 
-      - name: Update feeds
+      - name: Update and install feeds
         run: |
+          set -e
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure target
+      - name: Configure H01 image
         run: |
+          set -e
           cp configs/pt15000-h01.config .config
           make defconfig
-          grep -E 'CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(meow|luci-app-meow|kmod-(zram|tcp-bbr|sched|sched-core|sched-cake|wireguard|tun|nft-socket|nft-tproxy)|zram-swap|tc-tiny|conntrack|nftables-json|luci-proto-wireguard)' .config > selected-config.txt || true
-          cat selected-config.txt
+          echo '--- selected target and packages ---'
+          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(luci|luci-app-meow|meow|kmod-(zram|tcp-bbr|sched|sched-core|sched-cake|wireguard|tun|nft-socket|nft-tproxy)|zram-swap|tc-tiny|luci-proto-wireguard|conntrack|nftables-json)(=|_)|CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g)' .config | tee selected-config.txt
+          missing=0
+          for sym in \
+            CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g \
+            CONFIG_PACKAGE_luci \
+            CONFIG_PACKAGE_meow \
+            CONFIG_PACKAGE_luci-app-meow \
+            CONFIG_PACKAGE_kmod-zram \
+            CONFIG_PACKAGE_zram-swap \
+            CONFIG_PACKAGE_kmod-tcp-bbr \
+            CONFIG_PACKAGE_kmod-sched-core \
+            CONFIG_PACKAGE_kmod-sched-cake \
+            CONFIG_PACKAGE_tc-tiny \
+            CONFIG_PACKAGE_kmod-wireguard \
+            CONFIG_PACKAGE_kmod-tun; do
+            if ! grep -q "^${sym}=y" .config; then
+              echo "MISSING: ${sym}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Download source tarballs
+        run: |
+          set -e
+          make -j"$(nproc)" download > download.log 2>&1 || { tail -n 200 download.log; exit 1; }
 
       - name: Build firmware
         run: |
-          make -j"$(nproc)" V=s 2>&1 | tee build.log
+          set -e
+          make -j"$(nproc)" V=s > build.log 2>&1 || { echo '--- build.log tail ---'; tail -n 300 build.log; exit 1; }
+          echo '--- built images ---'
+          ls -lh bin/targets/rtl9617c/generic/
+          cat bin/targets/rtl9617c/generic/sha256sums
+          df -h
 
-      - name: Collect images and verification files
-        if: always()
-        run: |
-          mkdir -p artifacts
-          cp -a bin/targets/rtl9617c/generic artifacts/ 2>/dev/null || true
-          cp selected-config.txt artifacts/ 2>/dev/null || true
-          (cd artifacts && sha256sum rtl9617c/generic/* 2>/dev/null > SHA256SUMS || true)
-          ls -lh artifacts/rtl9617c/generic 2>/dev/null || true
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-rtl9617c-pt15000-h01-updated
+          path: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
+            selected-config.txt
+          if-no-files-found: error
 
-      - name: Upload firmware artifacts
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pt15000-h01-updated-image
-          path: artifacts
-          retention-days: 30
+          name: pt15000-build-logs
+          path: |
+            .config
+            build.log
+            download.log
+            selected-config.txt
+          if-no-files-found: ignore
