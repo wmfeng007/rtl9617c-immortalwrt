@@ -20,6 +20,7 @@ This branch adds a GitHub Actions build for the Youhua PT15000-H01.
 - `meow` 0.31.3 + `luci-app-meow` from the pinned
   `zow2023/luci-app-meow` feed
 - KidNet scripts and the existing geosite database under `files/`
+- First-boot uci-defaults enabling meow, KidNet and the ZRAM swap service
 
 No node credentials, onboarding passwords, node subscriptions, private keys,
 or other secrets are intentionally included in this repository or in the
