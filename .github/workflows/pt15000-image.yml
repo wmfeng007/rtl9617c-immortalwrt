@@ -2,6 +2,9 @@ name: Build PT15000-H01 updated image
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - pt15000-h01-image
 
 permissions:
   contents: read
