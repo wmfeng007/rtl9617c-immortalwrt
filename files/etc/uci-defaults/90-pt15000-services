@@ -1,0 +1,6 @@
+#!/bin/sh
+# Enable the PT15000-specific services that are not auto-enabled by their packages.
+for svc in meow kidnet zram; do
+    [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" enable
+done
+exit 0
