@@ -1,6 +1,22 @@
 #!/bin/sh
 # Enable the PT15000-specific services that are not auto-enabled by their packages.
-for svc in meow kidnet zram; do
+for svc in meow kidnet zram tailscale; do
     [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" enable
 done
+
+# uci-defaults run after rcS has already expanded its boot start list, so a
+# newly enabled rc.d link is only picked up on the next boot. Start tailscaled
+# immediately as well; until the owner logs in with `tailscale up` it simply
+# runs unauthenticated and does not join any tailnet. Best-effort only: never
+# block boot or the remaining services. On later boots rc.d starts it at S80.
+if [ -x /etc/init.d/tailscale ]; then
+    if ! /etc/init.d/tailscale running >/dev/null 2>&1; then
+        # The package install does not create its state directory. Create it
+        # on the device overlay before the first start so tailscaled can
+        # create its private state file there instead of crash-looping.
+        mkdir -p /etc/tailscale 2>/dev/null || true
+        chmod 700 /etc/tailscale 2>/dev/null || true
+        /etc/init.d/tailscale start >/dev/null 2>&1 || true
+    fi
+fi
 exit 0

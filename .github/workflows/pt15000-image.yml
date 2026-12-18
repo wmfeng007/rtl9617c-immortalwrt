@@ -84,7 +84,7 @@ jobs:
           cp configs/pt15000-h01.config .config
           make defconfig
           echo '--- selected target and direct packages ---'
-          grep -E '^(CONFIG_TARGET_rtl9617c(=|_generic)|CONFIG_LUCI_LANG_zh_Hans=|CONFIG_PACKAGE_(luci-base|luci-theme-bootstrap|luci-mod-admin-full|luci-mod-network|luci-mod-status|luci-mod-system|luci-i18n-base-zh-cn|uhttpd|uhttpd-mod-ubus|meow|luci-app-meow|kmod-zram|zram-swap|kmod-tcp-bbr|kmod-sched-core|kmod-sched|kmod-sched-cake|tc-tiny|kmod-wireguard|kmod-tun|wireguard-tools|luci-proto-wireguard|kmod-nft-socket|kmod-nft-tproxy|conntrack|nftables-json))=' .config | sort | tee selected-config.txt
+          grep -E '^(CONFIG_TARGET_rtl9617c(=|_generic)|CONFIG_LUCI_LANG_zh_Hans=|CONFIG_PACKAGE_(luci-base|luci-theme-bootstrap|luci-mod-admin-full|luci-mod-network|luci-mod-status|luci-mod-system|luci-i18n-base-zh-cn|uhttpd|uhttpd-mod-ubus|meow|luci-app-meow|kmod-zram|zram-swap|kmod-tcp-bbr|kmod-sched-core|kmod-sched|kmod-sched-cake|tc-tiny|kmod-wireguard|kmod-tun|wireguard-tools|luci-proto-wireguard|kmod-nft-socket|kmod-nft-tproxy|conntrack|nftables-json|tailscale|ca-bundle))=' .config | sort | tee selected-config.txt
           missing=0
           for sym in \
             CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g \
@@ -114,7 +114,9 @@ jobs:
             CONFIG_PACKAGE_kmod-nft-socket \
             CONFIG_PACKAGE_kmod-nft-tproxy \
             CONFIG_PACKAGE_conntrack \
-            CONFIG_PACKAGE_nftables-json; do
+            CONFIG_PACKAGE_nftables-json \
+            CONFIG_PACKAGE_tailscale \
+            CONFIG_PACKAGE_ca-bundle; do
             if ! grep -qx "${sym}=y" .config; then
               echo "MISSING: ${sym}=y"
               missing=1
@@ -122,9 +124,9 @@ jobs:
           done
           if [ "$missing" -ne 0 ]; then
             echo '--- relevant package metadata ---'
-            grep -n -A14 -E '^Package: (luci-base|luci-theme-bootstrap|uhttpd|uhttpd-mod-ubus|luci-mod-(admin-full|network|status|system)|luci-i18n-base-zh-cn)$' tmp/.packageinfo 2>/dev/null | head -n 160 || true
-            echo '--- language/translation symbols in final .config ---'
-            grep -E '^(CONFIG_LUCI_LANG_zh_Hans|CONFIG_PACKAGE_luci-i18n-base-zh-cn)=' .config || true
+            grep -n -A18 -E '^Package: (luci-base|luci-theme-bootstrap|uhttpd|uhttpd-mod-ubus|luci-mod-(admin-full|network|status|system)|luci-i18n-base-zh-cn|tailscale|ca-bundle|kmod-tun)$' tmp/.packageinfo 2>/dev/null | head -n 220 || true
+            echo '--- language/translation/tailscale symbols in final .config ---'
+            grep -E '^(CONFIG_LUCI_LANG_zh_Hans|CONFIG_PACKAGE_(luci-i18n-base-zh-cn|tailscale|ca-bundle|kmod-tun))=' .config || true
             echo '--- end package metadata ---'
           fi
           exit "$missing"
@@ -162,7 +164,10 @@ jobs:
             CONFIG_PACKAGE_luci-mod-status \
             CONFIG_PACKAGE_luci-mod-system \
             CONFIG_LUCI_LANG_zh_Hans \
-            CONFIG_PACKAGE_luci-i18n-base-zh-cn; do
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn \
+            CONFIG_PACKAGE_tailscale \
+            CONFIG_PACKAGE_ca-bundle \
+            CONFIG_PACKAGE_kmod-tun; do
             grep -qx "${sym}=y" .config || fail "missing ${sym}=y in final .config"
             log "OK config: ${sym}=y"
           done
@@ -190,7 +195,8 @@ jobs:
             luci-i18n-base-zh-cn luci-lib-uqr rpcd-mod-iwinfo \
             meow luci-app-meow zram-swap kmod-zram kmod-tcp-bbr \
             kmod-wireguard luci-proto-wireguard wireguard-tools \
-            kmod-nft-socket kmod-nft-tproxy nftables-json; do
+            kmod-nft-socket kmod-nft-tproxy nftables-json \
+            tailscale ca-bundle kmod-tun; do
             grep -Fqx "${pkg_prefix}${pkg}" "$pkgdb" || fail "package not installed in build rootfs: ${pkg}"
             log "OK installed: ${pkg}"
           done
@@ -218,6 +224,35 @@ jobs:
           check_file www/luci-static/resources/view/network/interfaces.js
           check_file usr/lib/lua/luci/i18n/base.zh-cn.lmo
 
+          log "== Tailscale runtime files in build rootfs =="
+          check_file usr/sbin/tailscaled
+          test -x "$rootfs/usr/sbin/tailscaled" || fail "/usr/sbin/tailscaled is not executable"
+          log "OK executable file: /usr/sbin/tailscaled"
+          check_file usr/sbin/tailscale
+          test -x "$rootfs/usr/sbin/tailscale" || fail "/usr/sbin/tailscale CLI is not executable"
+          log "OK executable Tailscale CLI: /usr/sbin/tailscale"
+          check_file etc/config/tailscale
+          grep -q 'option state_file .*/etc/tailscale/tailscaled.state' "$rootfs/etc/config/tailscale" || fail "unexpected Tailscale state_file default"
+          log "OK file: /etc/config/tailscale (state_file on device overlay: /etc/tailscale/tailscaled.state)"
+          check_file etc/init.d/tailscale
+          test -x "$rootfs/etc/init.d/tailscale" || fail "/etc/init.d/tailscale is not executable"
+          sh -n "$rootfs/etc/init.d/tailscale" || fail "/etc/init.d/tailscale shell syntax error"
+          grep -q '^START=80$' "$rootfs/etc/init.d/tailscale" || fail "unexpected Tailscale init start priority"
+          grep -q 'procd_open_instance' "$rootfs/etc/init.d/tailscale" || fail "Tailscale init is not the expected procd service"
+          log "OK procd init: /etc/init.d/tailscale (START=80, sh -n passed)"
+          test -d "$rootfs/etc/tailscale" || fail "missing /etc/tailscale state directory in build rootfs"
+          check_file etc/tailscale/.keep
+          cmp -s files/etc/tailscale/.keep "$rootfs/etc/tailscale/.keep" || fail "/etc/tailscale/.keep in build rootfs differs from overlay source"
+          log "OK state directory exists: /etc/tailscale (from overlay placeholder .keep)"
+          if find "$rootfs/etc/tailscale" -mindepth 1 -maxdepth 1 ! -name '.keep' -print | grep -q .; then
+            find "$rootfs/etc/tailscale" -mindepth 1 -maxdepth 1 ! -name '.keep' -print >&2
+            fail "unexpected pre-seeded Tailscale state/auth files in build rootfs /etc/tailscale"
+          fi
+          if grep -Eiq 'auth.?key|TS_AUTHKEY' "$rootfs/etc/config/tailscale"; then
+            fail "unexpected Tailscale auth key option in /etc/config/tailscale"
+          fi
+          log "OK /etc/tailscale has no pre-seeded login state/auth files; /etc/config/tailscale has no auth key"
+
           log "== uhttpd defaults and first-boot overlay =="
           grep -Eq 'option[[:space:]]+home[[:space:]]+/www' "$rootfs/etc/config/uhttpd" || fail "uhttpd default home /www missing"
           grep -Eq 'option[[:space:]]+cgi_prefix[[:space:]]+/cgi-bin' "$rootfs/etc/config/uhttpd" || fail "uhttpd default cgi_prefix /cgi-bin missing"
@@ -233,10 +268,24 @@ jobs:
             sh -n "$rootfs/$f" || fail "overlay shell syntax error: /$f"
             log "OK overlay: /$f (present, executable, matches source, sh -n passed)"
           done
+          svc_overlay="$rootfs/etc/uci-defaults/90-pt15000-services"
+          grep -q 'for svc in meow kidnet zram tailscale;' "$svc_overlay" || fail "services overlay enable loop does not include tailscale"
+          grep -q '\[ -x "/etc/init.d/$svc" \] && "/etc/init.d/$svc" enable' "$svc_overlay" || fail "services overlay enable loop changed unexpectedly"
+          grep -q 'if \[ -x /etc/init.d/tailscale \]; then' "$svc_overlay" || fail "services overlay missing guarded tailscale block"
+          grep -q '/etc/init.d/tailscale running' "$svc_overlay" || fail "services overlay does not guard against duplicate tailscale start"
+          grep -q 'mkdir -p /etc/tailscale' "$svc_overlay" || fail "services overlay does not create the Tailscale state directory before start"
+          grep -q 'chmod 700 /etc/tailscale' "$svc_overlay" || fail "services overlay does not restrict the Tailscale state directory to 0700"
+          grep -q '/etc/init.d/tailscale start' "$svc_overlay" || fail "services overlay does not start tailscaled on first boot"
+          grep -q 'exit 0' "$svc_overlay" || fail "services overlay missing non-fatal exit 0"
+          mkdir_line="$(grep -n 'mkdir -p /etc/tailscale' "$svc_overlay" | head -n 1 | cut -d: -f1)"
+          chmod_line="$(grep -n 'chmod 700 /etc/tailscale' "$svc_overlay" | head -n 1 | cut -d: -f1)"
+          start_line="$(grep -n '/etc/init.d/tailscale start' "$svc_overlay" | head -n 1 | cut -d: -f1)"
+          [ -n "$mkdir_line" ] && [ -n "$chmod_line" ] && [ -n "$start_line" ] && [ "$mkdir_line" -lt "$start_line" ] && [ "$chmod_line" -lt "$start_line" ] || fail "services overlay must mkdir/chmod /etc/tailscale before starting tailscaled"
+          log "OK services overlay enables tailscale for boot, creates/chmods /etc/tailscale (0700) before starting tailscaled on first boot (guarded, best-effort)"
           grep -q 'uci -q delete uhttpd.main.lua_prefix' "$rootfs/etc/uci-defaults/90-pt15000-uhttpd" || fail "uhttpd overlay does not delete legacy lua_prefix"
           grep -q "uci -q set uhttpd.main.ubus_prefix='/ubus'" "$rootfs/etc/uci-defaults/90-pt15000-uhttpd" || fail "uhttpd overlay does not set ubus_prefix=/ubus"
           log "OK uhttpd overlay fixes stale lua_prefix and sets ubus_prefix=/ubus"
-          log "== web management stack static acceptance passed =="
+          log "== web management stack and Tailscale static acceptance passed =="
 
       - name: Upload firmware
         if: success()

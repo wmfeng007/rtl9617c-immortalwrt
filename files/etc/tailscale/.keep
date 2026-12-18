@@ -1,0 +1,2 @@
+Placeholder so the /etc/tailscale state directory exists in the image.
+This file contains no Tailscale credentials, auth keys or login state.
