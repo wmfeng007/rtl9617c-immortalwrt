@@ -84,7 +84,7 @@ jobs:
           cp configs/pt15000-h01.config .config
           make defconfig
           echo '--- selected target and direct packages ---'
-          grep -E '^(CONFIG_TARGET_rtl9617c(=|_generic)|CONFIG_PACKAGE_(luci-base|luci-theme-bootstrap|luci-mod-admin-full|luci-mod-network|luci-mod-status|luci-mod-system|luci-i18n-base-zh-cn|uhttpd|uhttpd-mod-ubus|meow|luci-app-meow|kmod-zram|zram-swap|kmod-tcp-bbr|kmod-sched-core|kmod-sched|kmod-sched-cake|tc-tiny|kmod-wireguard|kmod-tun|wireguard-tools|luci-proto-wireguard|kmod-nft-socket|kmod-nft-tproxy|conntrack|nftables-json))=' .config | sort | tee selected-config.txt
+          grep -E '^(CONFIG_TARGET_rtl9617c(=|_generic)|CONFIG_LUCI_LANG_zh_Hans=|CONFIG_PACKAGE_(luci-base|luci-theme-bootstrap|luci-mod-admin-full|luci-mod-network|luci-mod-status|luci-mod-system|luci-i18n-base-zh-cn|uhttpd|uhttpd-mod-ubus|meow|luci-app-meow|kmod-zram|zram-swap|kmod-tcp-bbr|kmod-sched-core|kmod-sched|kmod-sched-cake|tc-tiny|kmod-wireguard|kmod-tun|wireguard-tools|luci-proto-wireguard|kmod-nft-socket|kmod-nft-tproxy|conntrack|nftables-json))=' .config | sort | tee selected-config.txt
           missing=0
           for sym in \
             CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g \
@@ -96,6 +96,7 @@ jobs:
             CONFIG_PACKAGE_luci-mod-network \
             CONFIG_PACKAGE_luci-mod-status \
             CONFIG_PACKAGE_luci-mod-system \
+            CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
             CONFIG_PACKAGE_meow \
             CONFIG_PACKAGE_luci-app-meow \
@@ -121,7 +122,9 @@ jobs:
           done
           if [ "$missing" -ne 0 ]; then
             echo '--- relevant package metadata ---'
-            grep -E '^(Package: (luci-base|luci-theme-bootstrap|uhttpd|uhttpd-mod-ubus|luci-mod-(admin-full|network|status|system)|luci-i18n-base-zh-cn)|Provides:)' tmp/.packageinfo 2>/dev/null | head -n 80 || true
+            grep -n -A14 -E '^Package: (luci-base|luci-theme-bootstrap|uhttpd|uhttpd-mod-ubus|luci-mod-(admin-full|network|status|system)|luci-i18n-base-zh-cn)$' tmp/.packageinfo 2>/dev/null | head -n 160 || true
+            echo '--- language/translation symbols in final .config ---'
+            grep -E '^(CONFIG_LUCI_LANG_zh_Hans|CONFIG_PACKAGE_luci-i18n-base-zh-cn)=' .config || true
             echo '--- end package metadata ---'
           fi
           exit "$missing"
@@ -158,6 +161,7 @@ jobs:
             CONFIG_PACKAGE_luci-mod-network \
             CONFIG_PACKAGE_luci-mod-status \
             CONFIG_PACKAGE_luci-mod-system \
+            CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn; do
             grep -qx "${sym}=y" .config || fail "missing ${sym}=y in final .config"
             log "OK config: ${sym}=y"
