@@ -59,9 +59,16 @@ jobs:
 
       - name: Verify target and feed
         run: |
+          set -e
           grep -n 'youhua_pt1500_h01_2p5g' target/linux/rtl9617c/image/Makefile
+          grep -n 'src-git luci https://github.com/immortalwrt/luci.git^6839c87b4da0e8274ab6c0948e688c26447c1547' feeds.conf.default
           tail -n 8 feeds.conf.default
           ls -lh files/etc/meow/geosite.dat files/usr/bin/kidnet files/www/cgi-bin/kidnet
+          ls -l files/etc/uci-defaults/90-pt15000-services files/etc/uci-defaults/90-pt15000-uhttpd
+          test -x files/etc/uci-defaults/90-pt15000-services
+          test -x files/etc/uci-defaults/90-pt15000-uhttpd
+          sh -n files/etc/uci-defaults/90-pt15000-services
+          sh -n files/etc/uci-defaults/90-pt15000-uhttpd
 
       - name: Update and install feeds
         run: |
@@ -76,27 +83,47 @@ jobs:
           set -e
           cp configs/pt15000-h01.config .config
           make defconfig
-          echo '--- selected target and packages ---'
-          grep -E '^(CONFIG_TARGET_rtl9617c|CONFIG_PACKAGE_(luci|luci-app-meow|meow|kmod-(zram|tcp-bbr|sched|sched-core|sched-cake|wireguard|tun|nft-socket|nft-tproxy)|zram-swap|tc-tiny|luci-proto-wireguard|conntrack|nftables-json)(=|_)|CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g)' .config | tee selected-config.txt
+          echo '--- selected target and direct packages ---'
+          grep -E '^(CONFIG_TARGET_rtl9617c(=|_generic)|CONFIG_PACKAGE_(luci-base|luci-theme-bootstrap|luci-mod-admin-full|luci-mod-network|luci-mod-status|luci-mod-system|luci-i18n-base-zh-cn|uhttpd|uhttpd-mod-ubus|meow|luci-app-meow|kmod-zram|zram-swap|kmod-tcp-bbr|kmod-sched-core|kmod-sched|kmod-sched-cake|tc-tiny|kmod-wireguard|kmod-tun|wireguard-tools|luci-proto-wireguard|kmod-nft-socket|kmod-nft-tproxy|conntrack|nftables-json))=' .config | sort | tee selected-config.txt
           missing=0
           for sym in \
             CONFIG_TARGET_rtl9617c_generic_DEVICE_youhua_pt1500_h01_2p5g \
             CONFIG_PACKAGE_luci-base \
+            CONFIG_PACKAGE_luci-theme-bootstrap \
+            CONFIG_PACKAGE_uhttpd \
+            CONFIG_PACKAGE_uhttpd-mod-ubus \
+            CONFIG_PACKAGE_luci-mod-admin-full \
+            CONFIG_PACKAGE_luci-mod-network \
+            CONFIG_PACKAGE_luci-mod-status \
+            CONFIG_PACKAGE_luci-mod-system \
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn \
             CONFIG_PACKAGE_meow \
             CONFIG_PACKAGE_luci-app-meow \
             CONFIG_PACKAGE_kmod-zram \
             CONFIG_PACKAGE_zram-swap \
             CONFIG_PACKAGE_kmod-tcp-bbr \
             CONFIG_PACKAGE_kmod-sched-core \
+            CONFIG_PACKAGE_kmod-sched \
             CONFIG_PACKAGE_kmod-sched-cake \
             CONFIG_PACKAGE_tc-tiny \
             CONFIG_PACKAGE_kmod-wireguard \
-            CONFIG_PACKAGE_kmod-tun; do
-            if ! grep -q "^${sym}=y" .config; then
-              echo "MISSING: ${sym}"
+            CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_wireguard-tools \
+            CONFIG_PACKAGE_luci-proto-wireguard \
+            CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_conntrack \
+            CONFIG_PACKAGE_nftables-json; do
+            if ! grep -qx "${sym}=y" .config; then
+              echo "MISSING: ${sym}=y"
               missing=1
             fi
           done
+          if [ "$missing" -ne 0 ]; then
+            echo '--- relevant package metadata ---'
+            grep -E '^(Package: (luci-base|luci-theme-bootstrap|uhttpd|uhttpd-mod-ubus|luci-mod-(admin-full|network|status|system)|luci-i18n-base-zh-cn)|Provides:)' tmp/.packageinfo 2>/dev/null | head -n 80 || true
+            echo '--- end package metadata ---'
+          fi
           exit "$missing"
 
       - name: Download source tarballs
@@ -113,6 +140,100 @@ jobs:
           cat bin/targets/rtl9617c/generic/sha256sums
           df -h
 
+      - name: Static acceptance of web management stack
+        run: |
+          set -e
+          report=web-stack-acceptance.txt
+          : > "$report"
+          log() { echo "$@" | tee -a "$report"; }
+          fail() { echo "FAIL: $*" | tee -a "$report" >&2; exit 1; }
+
+          log "== final .config package symbols =="
+          for sym in \
+            CONFIG_PACKAGE_luci-base \
+            CONFIG_PACKAGE_luci-theme-bootstrap \
+            CONFIG_PACKAGE_uhttpd \
+            CONFIG_PACKAGE_uhttpd-mod-ubus \
+            CONFIG_PACKAGE_luci-mod-admin-full \
+            CONFIG_PACKAGE_luci-mod-network \
+            CONFIG_PACKAGE_luci-mod-status \
+            CONFIG_PACKAGE_luci-mod-system \
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn; do
+            grep -qx "${sym}=y" .config || fail "missing ${sym}=y in final .config"
+            log "OK config: ${sym}=y"
+          done
+
+          rootfs="$(find staging_dir build_dir -maxdepth 2 -type d -name 'root-rtl9617c' 2>/dev/null | head -n 1)"
+          [ -n "$rootfs" ] && [ -d "$rootfs" ] || fail "build rootfs root-rtl9617c not found"
+          log "rootfs: ${rootfs}"
+
+          if [ -f "$rootfs/lib/apk/db/installed" ]; then
+            pkgdb="$rootfs/lib/apk/db/installed"
+            pkg_prefix='P:'
+            log "package database: ${pkgdb} (apk)"
+          elif [ -f "$rootfs/usr/lib/opkg/status" ]; then
+            pkgdb="$rootfs/usr/lib/opkg/status"
+            pkg_prefix='Package: '
+            log "package database: ${pkgdb} (opkg)"
+          else
+            fail "no apk or opkg installed-package database in build rootfs"
+          fi
+
+          log "== installed packages in build rootfs =="
+          for pkg in \
+            luci-base luci-theme-bootstrap uhttpd uhttpd-mod-ubus \
+            luci-mod-admin-full luci-mod-network luci-mod-status luci-mod-system \
+            luci-i18n-base-zh-cn luci-lib-uqr rpcd-mod-iwinfo \
+            meow luci-app-meow zram-swap kmod-zram kmod-tcp-bbr \
+            kmod-wireguard luci-proto-wireguard wireguard-tools \
+            kmod-nft-socket kmod-nft-tproxy nftables-json; do
+            grep -Fqx "${pkg_prefix}${pkg}" "$pkgdb" || fail "package not installed in build rootfs: ${pkg}"
+            log "OK installed: ${pkg}"
+          done
+
+          log "== web stack files in build rootfs =="
+          check_file() {
+            test -s "$rootfs/$1" || fail "missing or empty rootfs file: /$1"
+            log "OK file: /$1"
+          }
+          check_file www/cgi-bin/luci
+          test -x "$rootfs/www/cgi-bin/luci" || fail "/www/cgi-bin/luci is not executable"
+          grep -q 'luci\.dispatcher' "$rootfs/www/cgi-bin/luci" || fail "/www/cgi-bin/luci is not the LuCI ucode dispatcher"
+          log "OK executable ucode dispatcher: /www/cgi-bin/luci"
+          check_file www/luci-static/bootstrap/cascade.css
+          check_file usr/share/ucode/luci/template/themes/bootstrap/header.ut
+          check_file usr/share/ucode/luci/template/themes/bootstrap/footer.ut
+          check_file usr/share/ucode/luci/template/themes/bootstrap/sysauth.ut
+          check_file usr/share/ucode/luci/uhttpd.uc
+          check_file usr/share/ucode/luci/dispatcher.uc
+          check_file usr/lib/uhttpd_ubus.so
+          check_file usr/sbin/uhttpd
+          check_file usr/share/luci/menu.d/luci-mod-network.json
+          check_file usr/share/luci/menu.d/luci-mod-status.json
+          check_file usr/share/luci/menu.d/luci-mod-system.json
+          check_file www/luci-static/resources/view/network/interfaces.js
+          check_file usr/lib/lua/luci/i18n/base.zh-cn.lmo
+
+          log "== uhttpd defaults and first-boot overlay =="
+          grep -Eq 'option[[:space:]]+home[[:space:]]+/www' "$rootfs/etc/config/uhttpd" || fail "uhttpd default home /www missing"
+          grep -Eq 'option[[:space:]]+cgi_prefix[[:space:]]+/cgi-bin' "$rootfs/etc/config/uhttpd" || fail "uhttpd default cgi_prefix /cgi-bin missing"
+          log "OK uhttpd package defaults keep home /www and cgi_prefix /cgi-bin"
+          test -e "$rootfs/etc/rc.d/S50uhttpd" || fail "uhttpd boot service not enabled in build rootfs"
+          log "OK uhttpd enabled for boot: /etc/rc.d/S50uhttpd"
+          for f in etc/uci-defaults/90-pt15000-services etc/uci-defaults/90-pt15000-uhttpd; do
+            test -f "files/$f" || fail "overlay source missing: files/$f"
+            test -x "files/$f" || fail "overlay source is not executable: files/$f"
+            test -f "$rootfs/$f" || fail "overlay file missing from build rootfs: /$f"
+            test -x "$rootfs/$f" || fail "overlay file is not executable in build rootfs: /$f"
+            cmp -s "files/$f" "$rootfs/$f" || fail "overlay file in build rootfs differs from source: /$f"
+            sh -n "$rootfs/$f" || fail "overlay shell syntax error: /$f"
+            log "OK overlay: /$f (present, executable, matches source, sh -n passed)"
+          done
+          grep -q 'uci -q delete uhttpd.main.lua_prefix' "$rootfs/etc/uci-defaults/90-pt15000-uhttpd" || fail "uhttpd overlay does not delete legacy lua_prefix"
+          grep -q "uci -q set uhttpd.main.ubus_prefix='/ubus'" "$rootfs/etc/uci-defaults/90-pt15000-uhttpd" || fail "uhttpd overlay does not set ubus_prefix=/ubus"
+          log "OK uhttpd overlay fixes stale lua_prefix and sets ubus_prefix=/ubus"
+          log "== web management stack static acceptance passed =="
+
       - name: Upload firmware
         if: success()
         uses: actions/upload-artifact@v4
@@ -123,6 +244,7 @@ jobs:
             bin/targets/rtl9617c/generic/sha256sums
             bin/targets/rtl9617c/generic/profiles.json
             selected-config.txt
+            web-stack-acceptance.txt
           if-no-files-found: error
 
       - name: Upload build logs

@@ -1,0 +1,48 @@
+#!/bin/sh
+# PT15000-H01 first-boot web server fix.
+#
+# The uhttpd package default still ships a legacy Lua SGI handler for
+# /cgi-bin/luci, while the pinned LuCI provides the ucode dispatcher at
+# /www/cgi-bin/luci. Drop the stale lua_prefix and expose ubus at /ubus so
+# the stock LuCI web UI works on a freshly flashed image.
+#
+# Sourced by /etc/init.d/boot before S50uhttpd starts. Keep it idempotent and
+# never abort boot; on failure return non-zero so uci-defaults retries it on
+# the next boot.
+
+uci -q get uhttpd.main >/dev/null 2>&1 || exit 0
+
+changed=0
+
+if uci -q get uhttpd.main.lua_prefix >/dev/null 2>&1; then
+    if uci -q delete uhttpd.main.lua_prefix; then
+        changed=1
+    else
+        echo "pt15000-uhttpd: failed to delete stale uhttpd.main.lua_prefix" >&2
+        exit 1
+    fi
+fi
+
+if [ "$(uci -q get uhttpd.main.ubus_prefix)" != "/ubus" ]; then
+    if uci -q set uhttpd.main.ubus_prefix='/ubus'; then
+        changed=1
+    else
+        echo "pt15000-uhttpd: failed to set uhttpd.main.ubus_prefix=/ubus" >&2
+        exit 1
+    fi
+fi
+
+if [ "$changed" = "1" ]; then
+    if ! uci -q commit uhttpd; then
+        echo "pt15000-uhttpd: failed to commit uhttpd configuration" >&2
+        exit 1
+    fi
+fi
+
+# At first boot uhttpd is not running yet; only reload if it is already up
+# (for example when the script is re-run manually on a live system).
+if pidof uhttpd >/dev/null 2>&1; then
+    /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+fi
+
+exit 0
