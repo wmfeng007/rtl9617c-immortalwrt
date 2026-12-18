@@ -172,23 +172,54 @@ jobs:
             log "OK config: ${sym}=y"
           done
 
-          rootfs="$(find staging_dir build_dir -maxdepth 2 -type d -name 'root-rtl9617c' 2>/dev/null | head -n 1)"
-          [ -n "$rootfs" ] && [ -d "$rootfs" ] || fail "build rootfs root-rtl9617c not found"
-          log "rootfs: ${rootfs}"
-
+          # staging_dir/target-.../root-rtl9617c is only an old per-package
+          # staging view and has no package database. build_dir holds both
+          # root-rtl9617c (the prepared rootfs used for the squashfs image:
+          # packages + overlay + postinst + rc.d links) and root.orig-rtl9617c
+          # (raw apk-installed rootfs used to generate the final .manifest).
+          # Scan both names and pick the prepared final rootfs; log every
+          # candidate so a wrong path is immediately visible.
+          log "== candidate build rootfs directories =="
+          rootfs=""
+          pkgdb=""
+          pkg_prefix=""
+          for cand in $(find staging_dir build_dir -maxdepth 2 -type d \( -name 'root-rtl9617c' -o -name 'root.orig-rtl9617c' \) 2>/dev/null | sort); do
+            cand_db=""
+            cand_prefix=""
+            if [ -f "$cand/lib/apk/db/installed" ]; then
+              cand_db="$cand/lib/apk/db/installed"
+              cand_prefix='P:'
+            elif [ -f "$cand/usr/lib/opkg/status" ]; then
+              cand_db="$cand/usr/lib/opkg/status"
+              cand_prefix='Package: '
+            fi
+            if [ -f "$cand/www/cgi-bin/luci" ]; then has_dispatcher=yes; else has_dispatcher=no; fi
+            if [ -n "$cand_db" ]; then has_pkgdb=yes; else has_pkgdb=no; fi
+            if [ -f "$cand/etc/uci-defaults/90-pt15000-uhttpd" ] && [ -f "$cand/etc/uci-defaults/90-pt15000-services" ]; then has_overlay=yes; else has_overlay=no; fi
+            if [ -e "$cand/etc/rc.d/S50uhttpd" ]; then has_rc=yes; else has_rc=no; fi
+            log "candidate: ${cand} ucode_dispatcher=${has_dispatcher} package_db=${has_pkgdb} overlay=${has_overlay} S50uhttpd=${has_rc}"
+            if [ -z "$rootfs" ] && [ -n "$cand_db" ] && [ "$has_dispatcher" = yes ] && [ "$has_overlay" = yes ] && [ "$has_rc" = yes ]; then
+              rootfs="$cand"
+              pkgdb="$cand_db"
+              pkg_prefix="$cand_prefix"
+            fi
+          done
+          [ -n "$rootfs" ] && [ -d "$rootfs" ] || fail "no prepared build rootfs with /www/cgi-bin/luci, package DB, overlay uci-defaults and S50uhttpd found"
+          log "selected prepared build rootfs: ${rootfs}"
           if [ -f "$rootfs/lib/apk/db/installed" ]; then
-            pkgdb="$rootfs/lib/apk/db/installed"
-            pkg_prefix='P:'
             log "package database: ${pkgdb} (apk)"
-          elif [ -f "$rootfs/usr/lib/opkg/status" ]; then
-            pkgdb="$rootfs/usr/lib/opkg/status"
-            pkg_prefix='Package: '
-            log "package database: ${pkgdb} (opkg)"
           else
-            fail "no apk or opkg installed-package database in build rootfs"
+            log "package database: ${pkgdb} (opkg)"
           fi
 
-          log "== installed packages in build rootfs =="
+          log "== final installed-package manifest =="
+          manifest="$(find bin/targets/rtl9617c/generic -maxdepth 1 -type f -name '*.manifest' 2>/dev/null | sort | head -n 1)"
+          [ -n "$manifest" ] && [ -s "$manifest" ] || fail "final installed-package manifest not found under bin/targets/rtl9617c/generic"
+          manifest_pkgs="$(awk '{print $1}' "$manifest" | sort -u)"
+          [ -n "$manifest_pkgs" ] || fail "installed-package manifest is empty or has an unexpected format: ${manifest}"
+          log "installed-package manifest: ${manifest} ($(printf '%s\n' "$manifest_pkgs" | wc -l) packages)"
+
+          log "== required packages: rootfs package DB + final image manifest =="
           for pkg in \
             luci-base luci-theme-bootstrap uhttpd uhttpd-mod-ubus \
             luci-mod-admin-full luci-mod-network luci-mod-status luci-mod-system \
@@ -197,8 +228,9 @@ jobs:
             kmod-wireguard luci-proto-wireguard wireguard-tools \
             kmod-nft-socket kmod-nft-tproxy nftables-json \
             tailscale ca-bundle kmod-tun; do
-            grep -Fqx "${pkg_prefix}${pkg}" "$pkgdb" || fail "package not installed in build rootfs: ${pkg}"
-            log "OK installed: ${pkg}"
+            grep -Fqx "${pkg_prefix}${pkg}" "$pkgdb" || fail "package not present in build rootfs package DB: ${pkg}"
+            printf '%s\n' "$manifest_pkgs" | grep -Fqx "$pkg" || fail "package not present in final installed-package manifest: ${pkg}"
+            log "OK installed (rootfs DB + manifest): ${pkg}"
           done
 
           log "== web stack files in build rootfs =="
@@ -294,6 +326,7 @@ jobs:
           name: immortalwrt-rtl9617c-pt15000-h01-updated
           path: |
             bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/*.manifest
             bin/targets/rtl9617c/generic/sha256sums
             bin/targets/rtl9617c/generic/profiles.json
             selected-config.txt
