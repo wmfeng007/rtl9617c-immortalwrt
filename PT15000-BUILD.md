@@ -82,8 +82,10 @@ etc.), cleans apt caches, and only drops the optional runner swapfile when
 more than 18 GiB is not already free and RAM is at least 12 GiB. It uses
 `apt-get --no-install-recommends` for the verified dependency list and prints
 disk usage again after dependency installation, before the build and after a
-successful or failed build. No image package/config content is changed by
-this cleanup.
+successful or failed build. Feed update/install steps retry transient GitHub
+TLS/network failures with bounded backoff (up to 4 update attempts and 3
+install attempts). No image package/config content is changed by this
+cleanup or retry logic.
 
 No node credentials, onboarding passwords, node subscriptions, private keys,
 Tailscale auth keys/tailnet state, or other secrets are intentionally

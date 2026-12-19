@@ -150,8 +150,32 @@ jobs:
           set -e
           printf '%s\n' 'src-git meowfeed https://github.com/zow2023/luci-app-meow.git^db04b9ecc0d38965da99ddc82cebdf481f0490b0' >> feeds.conf.default
           tail -n 3 feeds.conf.default
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          retry_cmd() {
+            attempts="$1"
+            shift
+            n=1
+            while [ "$n" -le "$attempts" ]; do
+              echo ">>> attempt ${n}/${attempts}: $*"
+              set +e
+              "$@"
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              echo ">>> attempt ${n}/${attempts} failed with exit ${rc}"
+              if [ "$n" -ge "$attempts" ]; then
+                return "$rc"
+              fi
+              delay=$((n * 15))
+              echo ">>> retrying in ${delay}s after transient failure"
+              sleep "$delay"
+              n=$((n + 1))
+            done
+          }
+          # Feeds are pinned/refetched from GitHub; tolerate transient TLS/network failures.
+          retry_cmd 4 ./scripts/feeds update -a
+          retry_cmd 3 ./scripts/feeds install -a
 
       - name: Configure H01 image
         run: |
