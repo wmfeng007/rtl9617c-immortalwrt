@@ -71,6 +71,20 @@ This is static build acceptance only. It does not flash a device or claim
 hardware verification; in particular, HTTP behaviour after first boot must
 still be verified on the target unit.
 
+## Build runner disk headroom
+
+The GitHub-hosted Ubuntu runner starts with only about 9-13 GiB free, which
+is not enough for the full kernel + package compile. Before installing build
+dependencies the workflow logs `df -h`/`du`/`free -h`, removes unused
+preinstalled SDKs and toolchains (Android, .NET, GHC/ghcup, CodeQL, Boost,
+Chromium, Swift, Conda, PowerShell, Julia, hosted-toolcache language copies,
+etc.), cleans apt caches, and only drops the optional runner swapfile when
+more than 18 GiB is not already free and RAM is at least 12 GiB. It uses
+`apt-get --no-install-recommends` for the verified dependency list and prints
+disk usage again after dependency installation, before the build and after a
+successful or failed build. No image package/config content is changed by
+this cleanup.
+
 No node credentials, onboarding passwords, node subscriptions, private keys,
 Tailscale auth keys/tailnet state, or other secrets are intentionally
 included in this repository or in the build overlay. The image contains

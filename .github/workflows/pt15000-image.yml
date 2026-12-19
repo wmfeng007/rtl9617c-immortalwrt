@@ -24,13 +24,86 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Free GitHub-hosted runner disk space
+        run: |
+          set -e
+          echo '--- disk before cleanup ---'
+          df -h
+          echo '--- memory and swap before cleanup ---'
+          free -h
+          swapon --show || true
+          echo '--- largest directories before cleanup ---'
+          sudo du -xh -d1 /usr/local /opt /usr/share /var /home/runner 2>/dev/null | sort -h | tail -n 35 || true
+
+          # Preinstalled SDKs/toolchains not used by this OpenWrt build.
+          # Keep runner Node, system Python, system GCC/binutils, and the
+          # preinstalled Rust paths used by the next step.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /opt/android \
+            /opt/android-sdk \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/share/swift \
+            /usr/share/miniconda \
+            /usr/local/share/powershell \
+            /opt/R \
+            /usr/local/julia* \
+            /usr/local/go \
+            /usr/local/lib/node_modules \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli \
+            /opt/az \
+            /opt/microsoft \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/Java_* \
+            /opt/hostedtoolcache/Java-Temurin* \
+            || true
+          sudo apt-get clean || true
+          sudo rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* || true
+
+          echo '--- disk after cleanup ---'
+          df -h
+          echo '--- largest directories after cleanup ---'
+          sudo du -xh -d1 /usr/local /opt /usr/share /var /home/runner 2>/dev/null | sort -h | tail -n 35 || true
+
+          # If preinstalled tooling cleanup was not enough and the runner has
+          # plenty of RAM, drop the optional runner swapfile as well. Leave it
+          # alone when >= 18 GiB is already free.
+          avail_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"
+          mem_mb="$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
+          echo "disk_avail_kb=${avail_kb} mem_total_mb=${mem_mb}"
+          if [ "$avail_kb" -lt 18874368 ] && [ "$mem_mb" -ge 12000 ]; then
+            for swapfile in /mnt/swapfile /swapfile; do
+              if [ -f "$swapfile" ]; then
+                echo "dropping optional runner swapfile ${swapfile}"
+                sudo swapoff "$swapfile" 2>/dev/null || true
+                sudo rm -f "$swapfile" || true
+              fi
+            done
+            echo '--- disk after optional swapfile cleanup ---'
+            df -h
+          fi
+          echo '--- final pre-build disk check ---'
+          df -h
+          avail_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"
+          if [ "$avail_kb" -lt 10485760 ]; then
+            echo "WARNING: less than 10 GiB free on / after cleanup (${avail_kb} KiB free)"
+          fi
+
       - name: Install build dependencies
         run: |
           set -e
           df -h
           sudo dpkg --add-architecture i386
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache clang clang-18 cmake cpio curl device-tree-compiler ecj fastjar flex \
             g++ g++-multilib gawk gcc-multilib gettext git gnutls-dev gperf haveged help2man \
@@ -43,6 +116,8 @@ jobs:
           clang-18 --version
           ld.lld-18 --version
           llvm-objcopy-18 --version || llvm-objcopy --version
+          sudo apt-get clean || true
+          echo '--- disk after dependency installation ---'
           df -h
 
       - name: Install Rust and musl target
@@ -139,11 +214,16 @@ jobs:
       - name: Build firmware
         run: |
           set -e
-          make -j"$(nproc)" V=s > build.log 2>&1 || { echo '--- build.log tail ---'; tail -n 300 build.log; exit 1; }
+          echo '--- disk before build ---'
+          df -h
+          free -h
+          make -j"$(nproc)" V=s > build.log 2>&1 || { echo '--- build.log tail ---'; tail -n 300 build.log; echo '--- disk after failed build ---'; df -h; exit 1; }
           echo '--- built images ---'
           ls -lh bin/targets/rtl9617c/generic/
           cat bin/targets/rtl9617c/generic/sha256sums
+          echo '--- disk after build ---'
           df -h
+          du -sh build_dir staging_dir bin 2>/dev/null || true
 
       - name: Static acceptance of web management stack
         run: |
